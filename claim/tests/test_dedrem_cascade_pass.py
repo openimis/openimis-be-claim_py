@@ -6,7 +6,7 @@ from unittest import mock
 
 from django.test import TestCase, override_settings
 
-from claim.models import ClaimDedRem
+from claim.models import Claim, ClaimDedRem
 from claim.tests.test_dedrem import DedRemScenarioMixin
 
 
@@ -82,3 +82,17 @@ class DedRemCascadePassTest(DedRemScenarioMixin, TestCase):
         for claim in (claim_b, claim_c):
             self.assertEqual(self.row(claim).rem_g, 200)
             self.assertEqual(self.row(claim).id, rows[claim.id])
+
+    def test_claim_recalculated_by_the_cascade_is_valuated_with_its_amount(self):
+        # C first gets the 300 left under the ceiling, then 700 once B is rejected.
+        claim_b = self.submit(self.make_claim(8))
+        claim_c = self.submit(self.make_claim(6))
+        self.assertEqual(self.row(claim_c).rem_g, 300)
+        self.reject_at_review(claim_b)
+        self.assertEqual(self.row(claim_c).rem_g, 700)
+
+        self.process(claim_c)
+        self.assertEqual(claim_c.status, Claim.STATUS_VALUATED)
+        self.assertEqual(claim_c.approved, 700)
+        self.assertEqual(claim_c.valuated, claim_c.approved)
+        self.assertEqual(claim_c.remunerated, claim_c.approved)
