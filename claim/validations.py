@@ -66,22 +66,136 @@ def initialize_dedrem_processing(claim, services):
     return errors, target_date, category, hospitalization, hf_level
 
 
+DEDREM_PREV_FIELDS = ("ded_g", "rem_g", "ded_ip", "ded_op", "rem_ip", "rem_op")
+DEDREM_ROW_FIELDS = (
+    "ded_g", "rem_g", "ded_ip", "ded_op", "rem_ip", "rem_op", "rem_consult",
+    "rem_hospitalization", "rem_delivery", "rem_antenatal", "rem_surgery",
+)
+
+
+def dedrem_prev_vector(row):
+    """The amounts of a DedRem row that other claims count as previous
+    consumption (what _get_dedrem sums), as a tuple of Decimals."""
+    if row is None:
+        return tuple(Decimal(0) for _ in DEDREM_PREV_FIELDS)
+    return tuple(Decimal(getattr(row, field) or 0) for field in DEDREM_PREV_FIELDS)
+
+
+class DedRemScopes(dict):
+    """
+    {policy_id: (policy, status)} of the policies a claim had or has a DedRem row
+    on (see delete_old_dedrems), with the claim's live rows before
+    (`old_rows`) and after (`new_rows`) the change, by policy id. The cascade uses
+    them to know by how much the consumption it counts changed.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.old_rows = {}
+        self.new_rows = {}
+
+
+class DedRemPass:
+    """
+    Context of one cascade pass (_recalculate_later_dedrems).
+
+    - The live DedRem rows of each policy involved are read once and kept up to
+      date in memory, so split_dedrems does not read them again for every
+      recalculated claim.
+    - Lookups that do not depend on the DedRem (valid policies, policy members,
+      product items and services, pricelist details) are memoised for the pass.
+    - The claim being recalculated keeps a row whose amounts do not change, and
+      a claim detail whose adjusted price does not change is not saved again.
+    """
+
+    _local = threading.local()
+
+    def __init__(self):
+        self.rows = {}
+        self.memo = {}
+        self.recomputing = None
+        self.old_rows = []
+        self.kept = set()
+
+    @classmethod
+    def current(cls):
+        return getattr(cls._local, "current", None)
+
+    def __enter__(self):
+        DedRemPass._local.current = self
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        DedRemPass._local.current = None
+        return False
+
+    @classmethod
+    def memoised(cls, key, compute):
+        current = cls.current()
+        if current is None:
+            return compute()
+        if key not in current.memo:
+            current.memo[key] = compute()
+        return current.memo[key]
+
+    def policy_rows(self, policy_id):
+        """{claim_id: live row} of the policy, read on first use."""
+        if policy_id not in self.rows:
+            self.rows[policy_id] = {
+                row.claim_id: row
+                for row in ClaimDedRem.objects.filter(
+                    policy_id=policy_id, *ClaimDedRem.filter_validity()
+                ).select_related("claim")
+            }
+        return self.rows[policy_id]
+
+    def start_claim(self, claim):
+        self.recomputing = claim.id
+        self.old_rows = []
+        self.kept = set()
+
+    def defers(self, claim):
+        """True when `claim` is the one being recalculated by this pass."""
+        return self.recomputing is not None and self.recomputing == claim.id
+
+    def finish_claim(self, claim):
+        """Delete the claim's old rows that were not kept."""
+        dropped = [row for row in self.old_rows if row.id not in self.kept]
+        if dropped:
+            ClaimDedRem.objects.filter(id__in=[row.id for row in dropped]).delete()
+            for row in dropped:
+                rows = self.rows.get(row.policy_id)
+                if rows is not None and rows.get(claim.id) is row:
+                    del rows[claim.id]
+        self.recomputing = None
+        self.old_rows = []
+        self.kept = set()
+
+
 def delete_old_dedrems(claim):
     """
     Delete the claim's DedRem rows (DedRem is a working table, rows are never
     archived) and return {policy_id: (policy, status)} of the deleted live rows,
     so the caller can recalculate the claims that counted them. The status is the
-    claim's stage as it stands now (ClaimDedRem.stage_of).
+    claim's stage as it stands now (ClaimDedRem.stage_of). The result is a
+    DedRemScopes that also holds the deleted live rows.
+
+    Inside a cascade pass, the rows of the claim being recalculated are only
+    deleted when the pass is done with it (DedRemPass.finish_claim), so that a
+    row whose amounts do not change can be kept.
     """
     rows = ClaimDedRem.objects.filter(claim_id=claim.id)
     stage = ClaimDedRem.stage_of(claim)
-    deleted = {
-        row.policy_id: (row.policy, stage)
-        for row in rows.filter(*ClaimDedRem.filter_validity()).select_related(
-            "policy__product"
-        )
-    }
-    rows.delete()
+    live = list(
+        rows.filter(*ClaimDedRem.filter_validity()).select_related("policy__product")
+    )
+    deleted = DedRemScopes({row.policy_id: (row.policy, stage) for row in live})
+    deleted.old_rows = {row.policy_id: row for row in live}
+    dedrem_pass = DedRemPass.current()
+    if dedrem_pass is not None and dedrem_pass.defers(claim):
+        dedrem_pass.old_rows = live
+    else:
+        rows.delete()
     return deleted
 
 
@@ -100,10 +214,13 @@ def delete_claim_dedrems(claim, user=None):
 def fetch_policies(claim, target_date, policies=None):
     """Retrieve valid policies if not provided."""
     if not policies:
-        policies = list(
-            get_valid_policies_qs(claim.insuree.id, target_date).prefetch_related(
-                "product"
-            )
+        policies = DedRemPass.memoised(
+            ("policies", claim.insuree_id, target_date),
+            lambda: list(
+                get_valid_policies_qs(claim.insuree_id, target_date).prefetch_related(
+                    "product"
+                )
+            ),
         )
     if not policies:
         logger.warning(f"No valid policies found for claim {claim.uuid}")
@@ -122,6 +239,7 @@ def fetch_items_and_services(claim, items=None, services=None):
                 item__isnull=False,
                 validity_to__isnull=True,
             ).filter(Q(Q(rejection_reason=0) | Q(rejection_reason__isnull=True)))
+            .select_related("item")
         )
     if services is None:
         services = list(
@@ -129,6 +247,7 @@ def fetch_items_and_services(claim, items=None, services=None):
                 service__isnull=False,
                 validity_to__isnull=True,
             ).filter(Q(Q(rejection_reason=0) | Q(rejection_reason__isnull=True)))
+            .select_related("service")
         )
     return items, services
 
@@ -171,12 +290,15 @@ def calculate_hospital_visit(product, hospitalization, hf_level):
 
 def get_policy_members(policy_id, target_date):
     """Count policy members."""
-    return Policy.objects.filter(
-        id=policy_id,
-        effective_date__lte=target_date,
-        expiry_date__gte=target_date,
-        validity_to__isnull=True,
-    ).count()
+    return DedRemPass.memoised(
+        ("members", policy_id, target_date),
+        lambda: Policy.objects.filter(
+            id=policy_id,
+            effective_date__lte=target_date,
+            expiry_date__gte=target_date,
+            validity_to__isnull=True,
+        ).count(),
+    )
 
 
 def initialize_deductibles_and_ceilings():
@@ -266,14 +388,24 @@ def split_dedrems(claim, status, policy, product):
     scope = get_dedrem_scope(product)
     if scope is None:
         return [], []
-    rows = (
-        ClaimDedRem.objects.filter(policy_id=policy.id, *ClaimDedRem.filter_validity())
-        .exclude(claim_id=claim.id)
-        .select_related("claim")
-    )
-    if scope == DEDREM_SCOPE_INSUREE:
-        rows = rows.filter(insuree_id=claim.insuree_id)
-    rows = list(rows)
+    dedrem_pass = DedRemPass.current()
+    if dedrem_pass is not None:
+        # same rows as the query below, kept in memory for the cascade pass
+        rows = [
+            row
+            for claim_id, row in dedrem_pass.policy_rows(policy.id).items()
+            if claim_id != claim.id
+            and (scope != DEDREM_SCOPE_INSUREE or row.insuree_id == claim.insuree_id)
+        ]
+    else:
+        rows = (
+            ClaimDedRem.objects.filter(policy_id=policy.id, *ClaimDedRem.filter_validity())
+            .exclude(claim_id=claim.id)
+            .select_related("claim")
+        )
+        if scope == DEDREM_SCOPE_INSUREE:
+            rows = rows.filter(insuree_id=claim.insuree_id)
+        rows = list(rows)
     previous = [row for row in rows if row.status >= status]
     target_date = get_claim_target_date(claim)
     to_recalculate = [
@@ -365,26 +497,162 @@ def recalculate_later_dedrems(claim, scopes, user=None):
     _recalculate_later_dedrems([(claim, scopes)], user)
 
 
+def _change_entries(changes):
+    """
+    The DedRem rows the `changes` replaced, as entries
+    {policy_id, insuree_id, old_stage, old, new_stage, new} where old and new are
+    dedrem_prev_vector of the row before and after (zero when absent) and the
+    stages say which claims counted them (None: no row). The stage of an old row
+    is "unknown" (on this branch it is derived from the claim, whose stage may
+    just have changed); every stage counts a checked claim's row, so only the
+    checked candidates can rely on it. None when a change carries no rows.
+    """
+    entries = []
+    for claim, scopes in changes:
+        old_rows = getattr(scopes, "old_rows", None)
+        new_rows = getattr(scopes, "new_rows", None)
+        if old_rows is None or new_rows is None:
+            return None
+        new_stage = ClaimDedRem.stage_of(claim)
+        for policy_id in set(old_rows) | set(new_rows):
+            old, new = old_rows.get(policy_id), new_rows.get(policy_id)
+            entries.append({
+                "policy_id": policy_id,
+                "insuree_id": (new or old).insuree_id,
+                "old_stage": None if old is None else "unknown",
+                "old": dedrem_prev_vector(old),
+                "new_stage": None if new is None else new_stage,
+                "new": dedrem_prev_vector(new),
+            })
+    return entries
+
+
+def _counted_delta(entries, policy_id, insuree_id, scope, stage):
+    """
+    By how much the previous consumption that a claim at `stage` counts on
+    `policy_id` changed through `entries` (see split_dedrems for what it counts),
+    or None when it cannot be told.
+    """
+    total = [Decimal(0)] * len(DEDREM_PREV_FIELDS)
+    for entry in entries:
+        if entry["policy_id"] != policy_id:
+            continue
+        if scope == DEDREM_SCOPE_INSUREE and entry["insuree_id"] != insuree_id:
+            continue
+        if entry["new_stage"] is not None and entry["new_stage"] >= stage:
+            total = [t + v for t, v in zip(total, entry["new"])]
+        old_stage = entry["old_stage"]
+        if old_stage is not None:
+            if old_stage == "unknown":
+                if stage > ClaimDedRem.STATUS_CHECKED:
+                    return None
+            elif old_stage < stage:
+                continue
+            total = [t - v for t, v in zip(total, entry["old"])]
+    return total
+
+
+def dedrem_unchanged(delta, row):
+    """
+    True when a claim whose live row is `row`, computed against a previous
+    consumption that has since changed by `delta`, would get the same row again:
+
+    - nothing it counts changed (delta is zero), or
+    - the consumption it counts only grew and the row neither deducts nor
+      remunerates anything: a smaller deductible or ceiling left cannot make it
+      deduct or remunerate more.
+
+    This assumes the row was current before the change, which a cascade cannot
+    check: the rows of earlier claims are not recalculated when a later claim
+    they count changes.
+    """
+    if delta is None:
+        return False
+    if all(value == 0 for value in delta):
+        return True
+    return all(value >= 0 for value in delta) and all(
+        value == 0 for value in dedrem_prev_vector(row)
+    )
+
+
 def _recalculate_later_dedrems(changes, user=None, exclude=()):
     """
     Recompute, once each and in reference date order, the claims that split_dedrems
     returns as to_recalculate for any of the (claim, scopes) `changes`, except the
     claims in `exclude`. The recalculation itself does not cascade.
+
+    The pass (DedRemPass) reads each policy's rows once and keeps them in memory,
+    and tracks by how much the consumption counted by each later claim changed:
+    a claim for which dedrem_unchanged holds is not recalculated. Once a change is
+    absorbed (a later claim takes back what the changed claim released, or the
+    limit is exhausted on both sides), the rest of the pass is skipped this way.
     """
-    candidates = {}
-    for claim, scopes in changes:
-        for policy, status in scopes.values():
-            _, to_recalculate = split_dedrems(claim, status, policy, policy.product)
-            for row in to_recalculate:
-                if row.claim_id not in exclude:
-                    candidates.setdefault(row.claim_id, row)
-    for row in sorted(
-        candidates.values(),
-        key=lambda r: (get_claim_target_date(r.claim), r.claim_id),
-    ):
-        later_claim = Claim.objects.get(id=row.claim_id)
-        logger.debug(f"DedRem changed: recalculating DedRem of claim {later_claim.uuid}")
-        process_dedrem(later_claim, user, status=row.status, cascade=False)
+    entries = _change_entries(changes)
+    with DedRemPass() as dedrem_pass:
+        policies = {}
+        candidates = {}
+        for claim, scopes in changes:
+            for policy, status in scopes.values():
+                policies[policy.id] = policy
+                _, to_recalculate = split_dedrems(claim, status, policy, policy.product)
+                for row in to_recalculate:
+                    if row.claim_id not in exclude:
+                        candidates.setdefault(row.claim_id, {})[row.policy_id] = row
+        if not candidates:
+            return
+        order = sorted(
+            candidates,
+            key=lambda claim_id: (
+                get_claim_target_date(next(iter(candidates[claim_id].values())).claim),
+                claim_id,
+            ),
+        )
+        claims = {
+            claim.id: claim
+            for claim in Claim.objects.filter(id__in=order).select_related(
+                "health_facility", "insuree"
+            )
+        }
+        recomputed = skipped = 0
+        for claim_id in order:
+            rows = candidates[claim_id]
+            stage = next(iter(rows.values())).status
+            if entries is not None and all(
+                dedrem_unchanged(
+                    _counted_delta(
+                        entries, policy_id, row.insuree_id,
+                        get_dedrem_scope(policies[policy_id].product), stage,
+                    ),
+                    row,
+                )
+                for policy_id, row in rows.items()
+            ):
+                skipped += 1
+                continue
+            later_claim = claims[claim_id]
+            before = {
+                policy_id: dedrem_pass.policy_rows(policy_id).get(claim_id)
+                for policy_id in policies
+            }
+            logger.debug(f"DedRem changed: recalculating DedRem of claim {later_claim.uuid}")
+            dedrem_pass.start_claim(later_claim)
+            process_dedrem(later_claim, user, status=stage, cascade=False)
+            dedrem_pass.finish_claim(later_claim)
+            recomputed += 1
+            if entries is not None:
+                for policy_id, old in before.items():
+                    new = dedrem_pass.policy_rows(policy_id).get(claim_id)
+                    if old is new:
+                        continue
+                    entries.append({
+                        "policy_id": policy_id,
+                        "insuree_id": (new or old).insuree_id,
+                        "old_stage": None if old is None else stage,
+                        "old": dedrem_prev_vector(old),
+                        "new_stage": None if new is None else stage,
+                        "new": dedrem_prev_vector(new),
+                    })
+        logger.debug(f"DedRem cascade: {recomputed} recalculated, {skipped} unchanged")
 
 
 def calculate_deductibles_and_ceilings(
@@ -533,6 +801,16 @@ def calculate_deductibles_and_ceilings(
 
 def get_pricelist_detail(claim, claim_detail, target_date, detail_is_item):
     """Fetch pricelist detail for item or service."""
+    return DedRemPass.memoised(
+        (
+            "pricelist", claim.health_facility_id, detail_is_item,
+            claim_detail.item_id if detail_is_item else claim_detail.service_id, target_date,
+        ),
+        lambda: _get_pricelist_detail(claim, claim_detail, target_date, detail_is_item),
+    )
+
+
+def _get_pricelist_detail(claim, claim_detail, target_date, detail_is_item):
     pricelist_detail_qs = (
         ItemsPricelistDetail if detail_is_item else ServicesPricelistDetail
     ).objects.filter(
@@ -835,7 +1113,10 @@ def apply_ceiling_exclusions(
 
 def update_claim_detail(claim_detail, is_process, result, relative_prices):
     """Update claim detail with processed values."""
+    changed = is_process or DedRemPass.current() is None
     if claim_detail.price_approved is None:
+        if claim_detail.price_adjusted != result["set_unit_price_adjusted"]:
+            changed = True
         claim_detail.price_adjusted = result["set_unit_price_adjusted"]
     if is_process:
         if claim_detail.price_origin == ProductItemOrService.ORIGIN_RELATIVE:
@@ -848,7 +1129,9 @@ def update_claim_detail(claim_detail, is_process, result, relative_prices):
             claim_detail.deductable_amount = result["set_price_deducted"]
             claim_detail.exceed_ceiling_amount = result["exceed_ceiling_amount"]
             claim_detail.remunerated_amount = result["set_price_remunerated"]
-    claim_detail.save()
+    if changed:
+        # inside a cascade pass, a detail whose adjusted price is unchanged is not saved
+        claim_detail.save()
     return relative_prices
 
 
@@ -861,7 +1144,10 @@ def create_claim_dedrem(claim, policy, user, deductibles, hospital_visit):
     in rem_g, repeated in ded_ip/rem_ip for a hospital visit or in ded_op/rem_op
     otherwise, and the remunerated amount per service category (rem_consult,
     rem_surgery, ...). The previous claims' consumption (prev) is not stored: it is
-    summed from their own rows each time.
+    summed from their own rows each time. Returns the row.
+
+    Inside a cascade pass, the claim being recalculated keeps its old row when
+    the amounts are the same (DedRemPass).
     """
     now = datetime.now()
     claim_ded_rem_to_create = {
@@ -884,7 +1170,28 @@ def create_claim_dedrem(claim, policy, user, deductibles, hospital_visit):
     else:
         claim_ded_rem_to_create["ded_op"] = deductibles["deducted"]
         claim_ded_rem_to_create["rem_op"] = deductibles["remunerated"]
-    ClaimDedRem.objects.create(**claim_ded_rem_to_create)
+    dedrem_pass = DedRemPass.current()
+    if dedrem_pass is not None and dedrem_pass.defers(claim):
+        # a recalculation that gives the same amounts keeps the row it had
+        old = next(
+            (
+                row
+                for row in dedrem_pass.old_rows
+                if row.policy_id == policy.id and row.id not in dedrem_pass.kept
+            ),
+            None,
+        )
+        if old is not None and all(
+            Decimal(getattr(old, field) or 0)
+            == Decimal(claim_ded_rem_to_create.get(field) or 0)
+            for field in DEDREM_ROW_FIELDS
+        ):
+            dedrem_pass.kept.add(old.id)
+            return old
+    row = ClaimDedRem.objects.create(**claim_ded_rem_to_create)
+    if dedrem_pass is not None and policy.id in dedrem_pass.rows:
+        dedrem_pass.rows[policy.id][claim.id] = row
+    return row
 
 
 def update_claim_status(claim, is_process, deductibles, user, products_id):
@@ -1155,6 +1462,20 @@ def get_product_items_services(
 ):
     if not elt_ids:
         return {}
+    return DedRemPass.memoised(
+        (
+            "product_elts", target_date, tuple(elt_ids), insuree_id, adult, item_or_service,
+            tuple(sorted(product_ids)), tuple(p.id for p in policies),
+        ),
+        lambda: _get_product_items_services(
+            target_date, elt_ids, insuree_id, adult, item_or_service, product_ids, policies
+        ),
+    )
+
+
+def _get_product_items_services(
+    target_date, elt_ids, insuree_id, adult, item_or_service, product_ids, policies
+):
     if item_or_service == "Item":
         model = ProductItem
         field = "item"
@@ -1337,7 +1658,9 @@ def process_dedrem(
             deductibles["relative_prices"] = update_claim_detail(
                 claim_detail, is_process, result, deductibles["relative_prices"]
             )
-        create_claim_dedrem(claim, policy, user, deductibles, hospital_visit)
+        row = create_claim_dedrem(claim, policy, user, deductibles, hospital_visit)
+        if isinstance(scopes, DedRemScopes):
+            scopes.new_rows[policy.id] = row
         merge_deductible(claim_deductibles, deductibles)
         previous_status = scopes.get(policy.id, (policy, status))[1]
         scopes[policy.id] = (policy, max(status, previous_status))

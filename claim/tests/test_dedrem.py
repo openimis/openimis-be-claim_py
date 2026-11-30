@@ -382,6 +382,12 @@ class DedRemBatchOrderTest(DedRemScenarioMixin, TestCase):
                 computed.count(claim.id), 1, f"claim {claim.code} computed {computed.count(claim.id)} times"
             )
 
+    def assert_skipped(self, counter, claim, row):
+        computed = [call.args[0].id for call in counter.call_args_list]
+        self.assertNotIn(claim.id, computed)
+        self.assertEqual(self.row(claim).id, row.id)
+        self.assertEqual(self.row(claim).rem_g, row.rem_g)
+
     def test_process_batch_handles_claims_by_reference_date(self):
         claim_a, claim_b, claim_c = self._submit_later_claim_first()
         outside_row = self.row(claim_c)
@@ -397,9 +403,10 @@ class DedRemBatchOrderTest(DedRemScenarioMixin, TestCase):
         # A (earlier) is settled first; B then counts A as processed.
         self.assertEqual(self.row(claim_a).rem_g, 700)
         self.assertEqual(self.row(claim_b).rem_g, 300)
-        # Each batch claim is computed once, and C once, by the cascade at the end.
-        self.assert_computed_once(counter, [claim_a, claim_b, claim_c])
-        self.assertNotEqual(self.row(claim_c).id, outside_row.id)
+        # Each batch claim is computed once. A and B swap 700 and 300 between them:
+        # C still counts 1000, so the cascade at the end skips it and keeps its row.
+        self.assert_computed_once(counter, [claim_a, claim_b])
+        self.assert_skipped(counter, claim_c, outside_row)
 
     def test_review_delivery_batch_handles_claims_by_reference_date(self):
         claim_a, claim_b, claim_c = self._submit_later_claim_first()
@@ -413,8 +420,8 @@ class DedRemBatchOrderTest(DedRemScenarioMixin, TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(self.row(claim_a).rem_g, 700)
         self.assertEqual(self.row(claim_b).rem_g, 300)
-        self.assert_computed_once(counter, [claim_a, claim_b, claim_c])
-        self.assertNotEqual(self.row(claim_c).id, outside_row.id)
+        self.assert_computed_once(counter, [claim_a, claim_b])
+        self.assert_skipped(counter, claim_c, outside_row)
 
 
 DEDREM_FIELDS = (
