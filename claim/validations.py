@@ -770,6 +770,7 @@ def validate_assign_prod_to_claimitems_and_services(
 def validate_assign_prod_elt(claim, elt, elt_ref, elt_qs, target_date, policies=None):
     visit_type_field = {
         "O": ("limitation_type", "limit_adult", "limit_child"),
+        Claim.INSUREE_CLAIM: ("limitation_type", "limit_adult", "limit_child"),
         "E": ("limitation_type_e", "limit_adult_e", "limit_child_e"),
         "R": ("limitation_type_r", "limit_adult_r", "limit_child_r"),
     }
