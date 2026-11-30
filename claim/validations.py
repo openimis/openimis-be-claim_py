@@ -910,6 +910,9 @@ def update_claim_status(claim, is_process, deductibles, user, products_id):
             claim.remunerated = None
         else:
             claim.status = Claim.STATUS_VALUATED
+            # a valuated claim carries its valuated amount, as in
+            # set_claim_processed_or_valuated; a processed one gets it from the batch
+            claim.valuated = claim.approved
             claim.remunerated = deductibles["remunerated"]
         claim.audit_user_id_process = getattr(user, "id_for_audit", -1)
         claim.process_stamp = now

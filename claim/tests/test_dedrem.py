@@ -34,6 +34,7 @@ from insuree.test_helpers import create_test_insuree
 from medical.test_helpers import create_test_item
 from medical_pricelist.test_helpers import add_item_to_hf_pricelist
 from policy.test_helpers import create_test_policy2
+from product.models import ProductItemOrService
 from product.test_helpers import create_test_product, create_test_product_item
 
 CEILING = 1000
@@ -317,6 +318,33 @@ class DedRemCascadeTest(DedRemScenarioMixin, TestCase):
         self.deliver_review(claim_c)
         self.assertNotEqual(self.row(claim_c).id, cascaded_row.id)
         self.assertEqual(self.row(claim_c).status, ClaimDedRem.STATUS_REVIEWED)
+
+
+class DedRemValuationTest(DedRemScenarioMixin, TestCase):
+    """
+    Processing ends in VALUATED when no detail has a relative price, and the
+    claim then carries its valuated amount, as set_claim_processed_or_valuated
+    does. With a relative price it ends in PROCESSED, valuated by a batch later.
+    """
+
+    def test_claim_without_relative_prices_is_valuated_with_its_amount(self):
+        claim = self.submit(self.make_claim(10))
+        self.process(claim)
+        self.assertEqual(claim.status, Claim.STATUS_VALUATED)
+        self.assertEqual(claim.approved, 700)
+        self.assertEqual(claim.valuated, claim.approved)
+        self.assertEqual(claim.remunerated, claim.approved)
+
+    def test_claim_with_relative_prices_is_processed(self):
+        create_test_product_item(
+            self.product,
+            self.item,
+            custom_props={"price_origin": ProductItemOrService.ORIGIN_RELATIVE},
+        )
+        claim = self.submit(self.make_claim(10))
+        self.process(claim)
+        self.assertEqual(claim.status, Claim.STATUS_PROCESSED)
+        self.assertIsNone(claim.remunerated)
 
 
 @override_settings(ROW_SECURITY=False)
