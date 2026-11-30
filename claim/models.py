@@ -73,6 +73,9 @@ signal_claim_rejection = dispatch.Signal(["claim"])
 
 
 class Claim(core_models.VersionedModel, core_models.ExtendableModel):
+    # Insurees cannot supply the clinical evidence required for emergency/referral scrutiny.
+    INSUREE_CLAIM = "I"
+
     @classmethod
     def get_rights(cls, action):
         """
