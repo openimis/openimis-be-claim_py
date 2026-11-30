@@ -193,3 +193,7 @@ msgstr ""
 
 #~ msgid "claim.validation.product_family.max_nb_visits"
 #~ msgstr "%(code)s: %(count)s is over maximum visits %(max)s"
+
+#: claim/schema.py:150
+msgid "claim.dedrem.filter_required"
+msgstr "Give a claim, policy or insuree to list DedRem rows"
