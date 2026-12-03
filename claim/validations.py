@@ -677,6 +677,7 @@ def update_claim_status(claim, is_process, deductibles, user, products_id):
         else:
             claim.status = Claim.STATUS_VALUATED
             claim.remunerated = deductibles["remunerated"]
+            claim.valuated = claim.approved
         claim.audit_user_id_process = getattr(user, "id_for_audit", -1)
         claim.process_stamp = now
         claim.date_processed = now
