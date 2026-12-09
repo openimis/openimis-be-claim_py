@@ -1,6 +1,7 @@
 import importlib
 import xml.etree.ElementTree as ET
 import logging
+from decimal import Decimal
 from typing import Callable, Dict
 
 from medical.models import Item, Service
@@ -12,6 +13,7 @@ from gettext import gettext as _
 
 from core.signals import register_service_signal
 from .apps import ClaimConfig
+from .financial_events import claim_valuated
 from django.conf import settings
 
 from claim.models import (
@@ -742,6 +744,10 @@ def processing_claim(claim, user, is_process=False, validate=True):
         - If `is_process` is True, updates the claim status to processed or valuated.
     """
     errors = []
+    # Validation may store the new status, so remember the one stored before it.
+    previous_status = (
+        Claim.objects.filter(pk=claim.pk).values_list("status", flat=True).first()
+    )
     target_date = get_claim_target_date(claim)
     if claim.insuree is not None:
         policies = get_valid_policies_qs(claim.insuree.id, target_date)
@@ -778,7 +784,9 @@ def processing_claim(claim, user, is_process=False, validate=True):
                 f"Claim {claim.uuid} is invalid, we deleted its dedrem ({deleted_dedrems})"
             )
     if is_process:
-        result = set_claim_processed_or_valuated(claim, errors, user)
+        result = set_claim_processed_or_valuated(
+            claim, errors, user, previous_status=previous_status
+        )
         if isinstance(result, Claim):
             errors += []
         else:
@@ -796,7 +804,14 @@ def submit_claim(claim, user):
 
 
 @register_service_signal("claim.claim_valuated")
-def set_claim_processed_or_valuated(claim, errors, user):
+def set_claim_processed_or_valuated(claim, errors, user, previous_status=None):
+    """
+    Store a checked claim as processed or valuated, or as rejected if there are errors.
+
+    Sends financial_events.claim_valuated when the claim becomes VALUATED.
+    previous_status is the status stored before processing started; it is read
+    from the database when not given.
+    """
     try:
         if errors:
             claim.status = Claim.STATUS_REJECTED
@@ -815,7 +830,28 @@ def set_claim_processed_or_valuated(claim, errors, user):
             from core.utils import TimeUtils
 
             claim.process_stamp = TimeUtils.now()
-        claim.save()
+        if claim.status == Claim.STATUS_VALUATED and claim.valuated is None:
+            # A valuated claim always carries its valuated amount.
+            claim.valuated = claim.approved
+        with transaction.atomic():
+            if previous_status is None:
+                previous_status = (
+                    Claim.objects.select_for_update()
+                    .filter(pk=claim.pk)
+                    .values_list("status", flat=True)
+                    .first()
+                )
+            claim.save()
+            if (
+                claim.status == Claim.STATUS_VALUATED
+                and previous_status != Claim.STATUS_VALUATED
+            ):
+                claim_valuated.send(
+                    sender=Claim,
+                    claim=claim,
+                    amount=Decimal(str(claim.valuated)),
+                    user=user,
+                )
         return claim
     except Exception as ex:
         error = {
