@@ -18,6 +18,25 @@ It is dedicated to be deployed as a module of [openimis-be_py](https://github.co
 * tblClaimDedRem > ClaimDedRem (deductibles and ceilings, see [docs/dedrem.md](docs/dedrem.md))
 * claim_ClaimAttachment > ClaimAttachment
 
+## Insuree claims
+
+`Claim.INSUREE_CLAIM` is the visit type `I` for claims submitted by an insuree.
+It distinguishes these claims from provider claims classified as ordinary (`O`),
+emergency (`E`) or referral (`R`), so reviewers can apply different scrutiny when
+the insuree cannot supply emergency or referral evidence.
+
+Create or update a claim with `visitType: "I"`. The existing GraphQL filter
+`claims(visitType: "I")` selects these claims, and the ORM equivalent is
+`Claim.objects.filter(visit_type=Claim.INSUREE_CLAIM)`.
+
+Insuree claims use ordinary product benefit limits for adults and children.
+The visit type remains `I` during adjudication; it does not automatically waive
+validation, select a review workflow or determine the payment recipient. No
+database migration is needed because the stored code fits the existing field.
+
+FHIR integrations must also support `I` in the FHIR module's Claim and
+ClaimResponse visit-type mappings.
+
 ## Listened Django Signals
 * `signal_mutation_module_validate["claim"]`: handles ClaimMutation
 
