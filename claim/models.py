@@ -15,6 +15,7 @@ from policy import models as policy_models
 from product import models as product_models
 from django.apps import apps
 from django.utils import timezone as django_tz
+from .uba import claim_admin_filter
 
 core_config = apps.get_app_config("core")
 ClaimAdmin = core_models.ClaimAdmin
@@ -60,12 +61,9 @@ class Feedback(core_models.VersionedModel):
         if settings.ROW_SECURITY and user.is_anonymous:
             return cls.no_rows(queryset)
         if settings.ROW_SECURITY:
-            queryset = LocationManager().build_user_location_filter_query(
-                user._u,
-                prefix="health_facility__location",
-                queryset=queryset,
-                loc_types=["D"],
-            )
+            # A feedback has no health facility of its own: it is as visible as its
+            # claim, which carries the location and the CLAIM_ADMIN (UBA) scope.
+            queryset = queryset.filter(claim__in=Claim.get_queryset(Claim.objects.all(), user))
         return queryset
 
 
@@ -328,7 +326,29 @@ class Claim(core_models.VersionedModel, core_models.ExtendableModel):
             user = user.context.user
         if settings.ROW_SECURITY and user.is_anonymous:
             return cls.no_rows(queryset)
-        if settings.ROW_SECURITY:
+        # without row security a caller may hand no user at all (system workflows)
+        anonymous = user is None or getattr(user, "is_anonymous", False)
+        technical = isinstance(getattr(user, "_u", None), core_models.TechnicalUser)
+        uba_filter = (
+            None if anonymous or technical
+            else claim_admin_filter(user, prefix="health_facility")
+        )
+        if uba_filter is not None:
+            # User Business Access: a user holding CLAIM_ADMIN links sees the claims of
+            # the linked facilities, whatever ROW_SECURITY says - a right held in the UBA
+            # bag is only granted on the linked facilities. The links replace the single
+            # facility pinned on the claim administrator (health_facility_id), of which
+            # they are the multi-valued form; any other user keeps its district scope as
+            # well, so a link narrows within the districts granted, never past them.
+            queryset = queryset.filter(uba_filter)
+            if settings.ROW_SECURITY and not getattr(user._u, "health_facility_id", None):
+                queryset = LocationManager().build_user_location_filter_query(
+                    user._u,
+                    prefix="health_facility__location",
+                    queryset=queryset,
+                    loc_types=["D"],
+                )
+        elif settings.ROW_SECURITY:
             # TechnicalUsers don't have health_facility_id attribute
             if hasattr(user._u, "health_facility_id") and user._u.health_facility_id:
                 queryset = queryset.filter(
@@ -389,12 +409,8 @@ class FeedbackPrompt(core_models.VersionedModel):
         if settings.ROW_SECURITY and user.is_anonymous:
             return cls.no_rows(queryset)
         if settings.ROW_SECURITY:
-            queryset = LocationManager().build_user_location_filter_query(
-                user._u,
-                prefix="health_facility__location",
-                queryset=queryset,
-                loc_types=["D"],
-            )
+            # as visible as its claim, see Feedback.get_queryset
+            queryset = queryset.filter(claim__in=Claim.get_queryset(Claim.objects.all(), user))
 
         return queryset
 

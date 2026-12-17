@@ -13,6 +13,11 @@ from gettext import gettext as _
 
 from core.signals import register_service_signal
 from .apps import ClaimConfig
+from .uba import (
+    claim_admin_filter,
+    has_claim_perms,
+    restrict_to_claim_perms,
+)
 from .financial_events import claim_valuated
 from django.conf import settings
 
@@ -275,6 +280,23 @@ def get_saved_claim_field_errors(claim):
     return errors
 
 
+def user_health_facilities(user, queryset):
+    """
+    The health facilities of `queryset` the user may file claims for: the location
+    row security and, for a user holding CLAIM_ADMIN links, only the linked ones.
+    """
+    from location.models import LocationManager
+
+    uba_filter = claim_admin_filter(user, prefix="")
+    if uba_filter is not None:
+        queryset = queryset.filter(uba_filter)
+        if getattr(user._u, "health_facility_id", None):
+            # the links replace the facility pinned on the claim administrator, as in
+            # Claim.get_queryset; its location scope is that one facility's district
+            return queryset
+    return LocationManager().build_user_location_filter_query(user._u, queryset=queryset)
+
+
 class ClaimSubmitService(object):
 
     def __init__(self, user):
@@ -303,7 +325,7 @@ class ClaimSubmitService(object):
         """
         Submission based on the GQL SubmitClaimMutation.async_mutate
         """
-        self._validate_submit_permissions()
+        self._validate_submit_permissions(claim.health_facility)
         self._validate_user_hf(claim.health_facility.code)
         if claim.status != Claim.STATUS_ENTERED:
             # only Entered claims are submitted: a claim in Error must be
@@ -325,17 +347,20 @@ class ClaimSubmitService(object):
 
         return self.__submit_to_checked(claim), []
 
-    def _validate_submit_permissions(self):
+    def _validate_submit_permissions(self, health_facility=None):
         if type(self.user) is AnonymousUser or not self.user.id:
             raise ValidationError(_("mutation.authentication_required"))
-        if not self.user.has_perms(ClaimConfig.gql_mutation_submit_claims_perms):
+        # global right, or the UBA right on the claim's facility (CLAIM_ADMIN link)
+        if not has_claim_perms(
+            self.user, ClaimConfig.gql_mutation_submit_claims_perms, health_facility
+        ):
             raise PermissionDenied(_("unauthorized"))
 
     def _validate_user_hf(self, hf_code):
-        from location.models import LocationManager, HealthFacility
+        from location.models import HealthFacility
 
-        hf = LocationManager().build_user_location_filter_query(
-            self.user._u, queryset=HealthFacility.filter_queryset().filter(code=hf_code)
+        hf = user_health_facilities(
+            self.user, HealthFacility.filter_queryset().filter(code=hf_code)
         )
         if not hf and settings.ROW_SECURITY:
             raise ClaimSubmitError(
@@ -420,10 +445,10 @@ class ClaimCreateService:
         self.user = user
 
     def _validate_user_hf(self, hf_id):
-        from location.models import LocationManager, HealthFacility
+        from location.models import HealthFacility
 
-        hf = LocationManager().build_user_location_filter_query(
-            self.user._u, queryset=HealthFacility.filter_queryset().filter(id=hf_id)
+        hf = user_health_facilities(
+            self.user, HealthFacility.filter_queryset().filter(id=hf_id)
         )
         if not hf and settings.ROW_SECURITY:
             raise ValidationError(
@@ -435,7 +460,7 @@ class ClaimCreateService:
         """
         Implementation based on the GQL CreateClaimMutation.async_mutate
         """
-        self._validate_permissions()
+        self._validate_permissions(claim.get("health_facility_id", None))
         self._validate_claim_fields(claim)
         self._validate_user_hf(claim.get("health_facility_id", None))
         self._ensure_entered_claim_fields(claim)
@@ -444,10 +469,13 @@ class ClaimCreateService:
         claim = self._create_claim_from_dict(claim)
         return claim
 
-    def _validate_permissions(self):
+    def _validate_permissions(self, health_facility=None):
         if type(self.user) is AnonymousUser or not self.user.id:
             raise ValidationError(_("mutation.authentication_required"))
-        if not self.user.has_perms(ClaimConfig.gql_mutation_create_claims_perms):
+        # global right, or the UBA right on the claim's facility (CLAIM_ADMIN link)
+        if not has_claim_perms(
+            self.user, ClaimConfig.gql_mutation_create_claims_perms, health_facility
+        ):
             raise PermissionDenied(_("unauthorized"))
 
     def _validate_claim_fields(self, claim):
@@ -931,17 +959,21 @@ def with_relative_prices(claim):
     )
 
 
-def set_claims_status(uuids, field, status, audit_data=None, user=None):
+def set_claims_status(uuids, field, status, audit_data=None, user=None, perms=None):
     """Set ``field`` to ``status`` on the claims named by ``uuids``.
 
     With a ``user``, only the claims that user may see are changed; the others
     are reported as not found. Without one (a system workflow such as claim
-    sampling), every named claim is changed.
+    sampling), every named claim is changed. With ``perms`` as well, only the claims
+    on whose health facility the user may exercise them (globally, or through a
+    CLAIM_ADMIN link and the UBA bag) are changed.
     """
     errors = []
     claims = Claim.objects.filter(uuid__in=uuids, *Claim.filter_validity())
     if user is not None:
         claims = Claim.get_queryset(claims, user)
+        if perms:
+            claims = restrict_to_claim_perms(claims, user, perms)
     remaining_uuid = list(set(map(str.upper, uuids)))
     for claim in claims:
         remaining_uuid.remove(claim.uuid.upper())
