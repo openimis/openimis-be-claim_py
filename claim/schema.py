@@ -17,6 +17,7 @@ from django.utils.translation import gettext as _
 from graphene_django.filter import DjangoFilterConnectionField
 from django.core.exceptions import PermissionDenied
 from .apps import ClaimConfig
+from .uba import has_claim_perms_somewhere
 
 # We do need all queries and mutations in the namespace here.
 from location.schema import HealthFacilityGQLType
@@ -194,13 +195,13 @@ class Query(graphene.ObjectType):
         return insuree_name
 
     def resolve_validate_claim_code(self, info, **kwargs):
-        if not info.context.user.has_perms(ClaimConfig.gql_query_claims_perms):
+        if not has_claim_perms_somewhere(info.context.user, ClaimConfig.gql_query_claims_perms):
             raise PermissionDenied(_("unauthorized"))
         errors = check_unique_claim_code(code=kwargs["claim_code"])
         return False if errors else True
 
     def resolve_claim(self, info, id=None, uuid=None, **kwargs):
-        if not info.context.user.has_perms(ClaimConfig.gql_query_claims_perms):
+        if not has_claim_perms_somewhere(info.context.user, ClaimConfig.gql_query_claims_perms):
             raise PermissionDenied(_("unauthorized"))
 
         # A plain Field gets no queryset hook from graphene, so the lookup goes
@@ -221,7 +222,7 @@ class Query(graphene.ObjectType):
             WITH = 1
             WITHOUT = 2
 
-        if not info.context.user.has_perms(ClaimConfig.gql_query_claims_perms):
+        if not has_claim_perms_somewhere(info.context.user, ClaimConfig.gql_query_claims_perms):
             raise PermissionDenied(_("unauthorized"))
         query = Claim.objects
         filters = []
@@ -295,7 +296,7 @@ class Query(graphene.ObjectType):
         return gql_optimizer.query(query, info)
 
     def resolve_claim_attachments(self, info, **kwargs):
-        if not info.context.user.has_perms(ClaimConfig.gql_query_claims_perms):
+        if not has_claim_perms_somewhere(info.context.user, ClaimConfig.gql_query_claims_perms):
             raise PermissionDenied(_("unauthorized"))
         return ClaimAttachment.get_queryset(ClaimAttachment.objects.all(), info)
 
@@ -306,7 +307,7 @@ class Query(graphene.ObjectType):
     # `resolve_claim_attachments` just above; returning `None` lets graphene use the
     # default manager, so only the check is added.
     def resolve_claim_attachment_type(self, info, **kwargs):
-        if not info.context.user.has_perms(ClaimConfig.gql_query_claims_perms):
+        if not has_claim_perms_somewhere(info.context.user, ClaimConfig.gql_query_claims_perms):
             raise PermissionDenied(_("unauthorized"))
 
     def resolve_claim_officers(self, info, search=None, **kwargs):
@@ -352,7 +353,7 @@ class Query(graphene.ObjectType):
     def resolve_claim_history(self, info, **kwargs):
         claim_uuid = kwargs.get('claim_uuid')
 
-        if not info.context.user.has_perms(ClaimConfig.gql_query_claims_perms):
+        if not has_claim_perms_somewhere(info.context.user, ClaimConfig.gql_query_claims_perms):
             raise PermissionDenied(_("unauthorized"))
 
         # History rows are superseded (validity_to set), so Claim.get_queryset,
