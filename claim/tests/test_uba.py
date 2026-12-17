@@ -27,7 +27,6 @@ from claim.services import ClaimCreateService
 from claim.test_helpers import create_test_claim, create_test_claim_attachment
 from claim.uba import (
     CLAIM_ADMIN_UBA_LINK_TYPE,
-    HEALTH_FACILITY_MODEL,
     has_claim_perms,
     has_claim_perms_on_claim,
     has_claim_perms_somewhere,
@@ -38,11 +37,6 @@ from core.test_helpers import (
     create_test_interactive_user,
     create_test_role_with_rights,
     create_test_user_business_access,
-)
-from core.uba_link_types import (
-    get_uba_link_type,
-    register_uba_link_type,
-    unregister_uba_link_type,
 )
 from location.models import Location
 from location.test_helpers import (
@@ -73,25 +67,9 @@ def claim_rights():
 
 class ClaimAdminLinkTypeMixin:
     """
-    The CLAIM_ADMIN credential is registered on the health facility by core (with the
-    backfill of the claim administrators). Registered here only while a core without that
-    registration is installed, and removed again, so the tests run against both.
+    Shared set-up. The CLAIM_ADMIN credential itself is registered on the health facility
+    by core (`core.apps`), with the backfill of the claim administrators.
     """
-
-    @classmethod
-    def setUpClass(cls):
-        cls._registered_link_type = get_uba_link_type(CLAIM_ADMIN_UBA_LINK_TYPE) is None
-        if cls._registered_link_type:
-            register_uba_link_type(
-                CLAIM_ADMIN_UBA_LINK_TYPE, "Claim administrator", models=(HEALTH_FACILITY_MODEL,)
-            )
-        super().setUpClass()
-
-    @classmethod
-    def tearDownClass(cls):
-        super().tearDownClass()
-        if cls._registered_link_type:
-            unregister_uba_link_type(CLAIM_ADMIN_UBA_LINK_TYPE)
 
     def setUp(self):
         super().setUp()
