@@ -1025,9 +1025,15 @@ class SaveClaimReviewMutation(OpenIMISMutation):
                 service_service_set = service.pop("service_service_set", [])
                 logger.debug(f"service_service_set {service_service_set} ")
                 claim.services.filter(id=service_id).update(**service)
+                claim_service = None
+                if service_service_set or service_item_set:
+                    claim_service = (
+                        claim.services.filter(id=service_id)
+                        .select_related("service")
+                        .first()
+                    )
                 for claim_service_service in service_service_set:
                     claim_service_code = claim_service_service.pop("sub_service_code")
-                    claim_service = claim.services.filter(id=service_id).first()
                     if claim_service:
                         service_element = Service.objects.filter(
                             *Service.filter_validity(), code=claim_service_code
@@ -1047,17 +1053,13 @@ class SaveClaimReviewMutation(OpenIMISMutation):
                                 )
                                 claim_service_service["qty_displayed"] = qty_asked
                                 price = qty_asked * price_asked
-                                service = Service.objects.get(
-                                    id=service_id, validity_to__isnull=True
-                                )
-                                if service.manualPrice:
-                                    price = service.price
+                                if claim_service.service.manualPrice:
+                                    price = claim_service.service.price
                                 claimed += price
                                 claim_service_to_update.update(**claim_service_service)
                         claim_service_elements.append(claim_service)
                 for claim_service_item in service_item_set:
                     claim_item_code = claim_service_item.pop("sub_item_code")
-                    claim_service = claim.services.filter(id=service_id).first()
                     if claim_service:
                         item_element = Item.objects.filter(
                             *Item.filter_validity(), code=claim_item_code
@@ -1073,11 +1075,8 @@ class SaveClaimReviewMutation(OpenIMISMutation):
                                 price_asked = claim_service_item.pop("price_asked", 0)
                                 claim_service_item["qty_displayed"] = qty_asked
                                 price = qty_asked * price_asked
-                                service = Service.objects.get(
-                                    id=service_id, validity_to__isnull=True
-                                )
-                                if service.manualPrice:
-                                    price = service.price
+                                if claim_service.service.manualPrice:
+                                    price = claim_service.service.price
                                 claimed += price
                                 claim_item_to_update.update(**claim_service_item)
 
